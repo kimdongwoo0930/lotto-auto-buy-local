@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    container_name: lotto-auto-buy
+    restart: always
+    env_file:
+      - .env
+    # DB는 Phase 1.5에서 추가 예정
+    # depends_on:
+    #   - mysql
+
+  # mysql:
+  #   image: mysql:8.0
+  #   container_name: lotto-mysql
+  #   restart: always
+  #   environment:
+  #     MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+  #     MYSQL_DATABASE: lotto
+  #   volumes:
+  #     - mysql_data:/var/lib/mysql
+  #   ports:
+  #     - "3306:3306"
+
+# volumes:
+#   mysql_data:

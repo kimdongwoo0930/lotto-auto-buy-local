@@ -1,0 +1,10 @@
+# dhapi는 공개 API가 안정적이지 않아서(내부 클래스를 직접 import해서 씀)
+# 버전을 고정한다. 올릴 때는 app/purchase/lotto645.py와 호환되는지 먼저 확인할 것.
+dhapi==4.2.4
+APScheduler
+requests
+python-dotenv
+# win720.py가 dhapi를 거치지 않고 el.dhlottery.co.kr을 직접 호출하며
+# RSA/AES를 쓰기 때문에 명시적으로 선언 (dhapi의 전이 의존성이라 이미 깔리긴 하지만
+# dhapi가 pycryptodome 의존을 빼면 조용히 깨지는 걸 방지)
+pycryptodome
