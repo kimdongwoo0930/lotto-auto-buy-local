@@ -8,3 +8,5 @@ python-dotenv
 # RSA/AES를 쓰기 때문에 명시적으로 선언 (dhapi의 전이 의존성이라 이미 깔리긴 하지만
 # dhapi가 pycryptodome 의존을 빼면 조용히 깨지는 걸 방지)
 pycryptodome
+# 로또 6/45 당첨 확인 알림에 첨부할 로또 공 이미지(PNG)를 그리는 데 사용
+Pillow>=10.1

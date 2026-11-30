@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from zoneinfo import ZoneInfo
@@ -18,7 +19,13 @@ import requests
 
 from app.config import settings
 from app.purchase.types import PurchaseResult
-from app.results import CheckResult
+from app.results import (
+    LOTTO_LINE_RE,
+    CheckResult,
+    WinningNumbers,
+    lotto645_rank,
+    parse_lotto645_games,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +48,12 @@ _CHECK_RESULT_COLOR = {
     "미추첨": _COLOR_PENDING,
 }
 
+_FIELD_VALUE_MAX = 1024  # 디스코드 embed field value 최대 길이
+
 # 구매내역(show_buy_list)이 주는 원문 형식을 파싱해서 예쁘게 다시 포맷한다.
 # lotto645: "[A] 자동: 8 22 32 33 35 36" -> "`A` 08 · 22 · 32 · 33 · 35 · 36"
+#           (파싱 정규식 LOTTO_LINE_RE는 app.results에 있다)
 # win720:   "2:023750"                  -> "`2조` 023750"
-_LOTTO_LINE_RE = re.compile(r"^\[(?P<slot>[A-E])\]\s*(?:자동|수동|반자동)\s*:\s*(?P<nums>.+)$")
 _WIN720_LINE_RE = re.compile(r"^(?P<group>\d+):(?P<number>\d+)$")
 
 
@@ -56,7 +65,7 @@ def _format_check_numbers(check: CheckResult, lottery_type: str) -> str:
             continue
 
         if lottery_type == "lotto645":
-            m = _LOTTO_LINE_RE.match(line)
+            m = LOTTO_LINE_RE.match(line)
             if m:
                 nums = " · ".join(f"{int(n):02d}" for n in m.group("nums").split())
                 lines.append(f"`{m.group('slot')}` {nums}")
@@ -72,7 +81,67 @@ def _format_check_numbers(check: CheckResult, lottery_type: str) -> str:
     return "\n".join(lines) if lines else "-"
 
 
-def _send_embed(embed: dict) -> None:
+def _field_value(text: str) -> str:
+    """embed field value 제약(비어있지 않음, 1024자 이하)을 지키도록 보정한다."""
+    text = (text or "").strip()
+    if not text:
+        return "-"
+    if len(text) > _FIELD_VALUE_MAX:
+        text = text[: _FIELD_VALUE_MAX - 1] + "…"
+    return text
+
+
+def _format_winning_numbers(winning: WinningNumbers) -> str:
+    nums = " · ".join(f"{n:02d}" for n in winning.numbers)
+    return f"{nums} + 보너스 {winning.bonus:02d}"
+
+
+def _format_lotto645_game(slot: str, game: list[int], winning: WinningNumbers) -> tuple[str, int | None]:
+    """게임 한 줄을 (표시 문자열, 등수)로 만든다. 당첨번호는 굵게, 2등의 보너스는 밑줄."""
+    rank, match_count, _ = lotto645_rank(game, winning)
+
+    parts = []
+    for n in game:
+        text = f"{n:02d}"
+        if n in winning.numbers:
+            text = f"**{text}**"
+        elif rank == 2 and n == winning.bonus:
+            text = f"__{text}__"
+        parts.append(text)
+
+    if rank is None:
+        suffix = "낙첨"
+    else:
+        suffix = f"🎉 **{rank}등**"
+    detail = "5개+보너스" if rank == 2 else f"{match_count}개 일치"
+    return f"`{slot}` {' · '.join(parts)} → {suffix} ({detail})", rank
+
+
+def _format_lotto645_check_numbers(check: CheckResult, winning: WinningNumbers) -> tuple[str, int | None]:
+    """게임별 등수/일치번호 강조가 들어간 번호 필드와, 전체 게임 중 최고 등수를 반환한다."""
+    lines = []
+    best: int | None = None
+    for raw_line in (check.numbers or "").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        games = parse_lotto645_games(line)
+        if not games:
+            lines.append(line)  # 파싱 안 되는 형식이면 원문 그대로 (방어적)
+            continue
+
+        slot, game = games[0]
+        text, rank = _format_lotto645_game(slot, game, winning)
+        lines.append(text)
+        if rank is not None and (best is None or rank < best):
+            best = rank
+
+    return "\n".join(lines), best
+
+
+def _send_embed(embed: dict, files: list[tuple[str, bytes, str]] | None = None) -> None:
+    """embed를 전송한다. files((파일명, 바이트, content_type) 목록)가 있으면 multipart로 첨부한다."""
     if not settings.discord_token or not settings.discord_channel_id:
         logger.warning("DISCORD_TOKEN / DISCORD_CHANNEL_ID가 설정되지 않아 알림을 건너뜁니다.")
         return
@@ -81,7 +150,20 @@ def _send_embed(embed: dict) -> None:
     url = f"{_API_BASE}/channels/{settings.discord_channel_id}/messages"
     headers = {"Authorization": f"Bot {settings.discord_token}"}
 
-    response = requests.post(url, headers=headers, json={"embeds": [embed]}, timeout=10)
+    if files:
+        payload = {
+            "embeds": [embed],
+            "attachments": [{"id": i, "filename": filename} for i, (filename, _, _) in enumerate(files)],
+        }
+        response = requests.post(
+            url,
+            headers=headers,
+            data={"payload_json": json.dumps(payload)},
+            files={f"files[{i}]": (filename, content, ctype) for i, (filename, content, ctype) in enumerate(files)},
+            timeout=10,
+        )
+    else:
+        response = requests.post(url, headers=headers, json={"embeds": [embed]}, timeout=10)
     response.raise_for_status()
 
 
@@ -128,9 +210,40 @@ def _build_purchase_embed(result: PurchaseResult) -> dict:
     return embed
 
 
+def _build_purchase_message(result: PurchaseResult) -> tuple[dict, list[tuple[str, bytes, str]] | None]:
+    """구매 알림 (embed, 첨부파일 목록)을 만든다.
+
+    구매 성공이고 번호가 있으면 공 이미지를 렌더링해 첨부하고 "번호" 텍스트 필드는 뺀다.
+    그 외(실패 알림 포함)이거나 렌더링이 실패하면 기존 텍스트 embed를 그대로 쓰고 첨부는 없다(None).
+    """
+    embed = _build_purchase_embed(result)
+    if result.status != "success" or not result.numbers:
+        return embed, None
+
+    try:
+        # Pillow가 없거나 깨져 있어도 알림 자체는 나가도록 import도 try 안에서 한다.
+        from app.notify.lotto_image import render_lotto645_purchase_image, render_win720_purchase_image
+
+        if result.type == "lotto645":
+            png = render_lotto645_purchase_image(result.numbers)
+        elif result.type == "win720":
+            png = render_win720_purchase_image(result.numbers)
+        else:
+            return embed, None
+    except Exception:
+        logger.warning("구매 알림 이미지 생성에 실패해 텍스트 embed로 대체합니다.", exc_info=True)
+        return embed, None
+
+    filename = f"{result.type}_buy_{result.round if result.round is not None else 'x'}.png"
+    embed["fields"] = [f for f in embed["fields"] if f["name"] != "번호"]
+    embed["image"] = {"url": f"attachment://{filename}"}
+    return embed, [(filename, png, "image/png")]
+
+
 def notify_purchase_result(result: PurchaseResult) -> None:
     """구매 결과를 디스코드 채널로 Embed 카드 형태로 전송한다."""
-    _send_embed(_build_purchase_embed(result))
+    embed, files = _build_purchase_message(result)
+    _send_embed(embed, files)
     logger.info("구매 알림 전송 완료 (type=%s, status=%s)", result.type, result.status)
 
 
@@ -145,19 +258,59 @@ def _build_check_embed(check: CheckResult | None, lottery_type: str, round_no: i
         }
 
     color = _CHECK_RESULT_COLOR.get(check.win_result, _COLOR_LOSE)
-    return {
-        "title": f"{label} 당첨 확인",
-        "color": color,
-        "fields": [
-            {"name": "회차", "value": f"{check.round}회", "inline": True},
-            {"name": "결과", "value": check.win_result, "inline": True},
-            {"name": "당첨금", "value": check.prize, "inline": True},
-            {"name": "번호", "value": _format_check_numbers(check, lottery_type), "inline": False},
-        ],
-    }
+    title = f"{label} 당첨 확인"
+    fields = [
+        {"name": "회차", "value": _field_value(f"{check.round}회"), "inline": True},
+        {"name": "결과", "value": _field_value(check.win_result), "inline": True},
+        {"name": "당첨금", "value": _field_value(check.prize), "inline": True},
+    ]
+
+    if lottery_type == "lotto645" and check.winning is not None:
+        numbers_text, best = _format_lotto645_check_numbers(check, check.winning)
+        fields.append({"name": "당첨번호", "value": _field_value(_format_winning_numbers(check.winning)), "inline": False})
+        fields.append({"name": "번호", "value": _field_value(numbers_text), "inline": False})
+        if best is not None:
+            title = f"{title} — 🎉 {best}등 당첨!"
+            color = _COLOR_SUCCESS
+    else:
+        fields.append({"name": "번호", "value": _field_value(_format_check_numbers(check, lottery_type)), "inline": False})
+
+    return {"title": title, "color": color, "fields": fields}
+
+
+def _build_check_message(
+    check: CheckResult | None, lottery_type: str, round_no: int
+) -> tuple[dict, list[tuple[str, bytes, str]] | None]:
+    """당첨 확인 (embed, 첨부파일 목록)을 만든다.
+
+    lotto645이고 당첨번호가 있으면 로또 공 이미지를 렌더링해 첨부한다. 이 경우 텍스트 필드인
+    "당첨번호"/"번호"는 이미지에 들어가므로 뺀다. 렌더링이 실패하면 기존 텍스트 embed로
+    폴백하며 첨부파일은 없다(None).
+    """
+    embed = _build_check_embed(check, lottery_type, round_no)
+    if check is None or lottery_type != "lotto645" or check.winning is None:
+        return embed, None
+
+    try:
+        # Pillow가 없거나 깨져 있어도 알림 자체는 나가도록 import도 try 안에서 한다.
+        from app.notify.lotto_image import render_lotto645_check_image
+
+        games = [game for line in (check.numbers or "").split("\n") for game in parse_lotto645_games(line.strip())]
+        if not games:
+            raise ValueError("파싱된 게임이 없습니다.")
+        png = render_lotto645_check_image(games, check.winning)
+    except Exception:
+        logger.warning("당첨 확인 이미지 생성에 실패해 텍스트 embed로 대체합니다.", exc_info=True)
+        return embed, None
+
+    filename = f"lotto645_{check.winning.round}.png"
+    embed["fields"] = [f for f in embed["fields"] if f["name"] not in ("당첨번호", "번호")]
+    embed["image"] = {"url": f"attachment://{filename}"}
+    return embed, [(filename, png, "image/png")]
 
 
 def notify_check_result(check: CheckResult | None, lottery_type: str, round_no: int) -> None:
     """당첨 확인 결과를 디스코드 채널로 전송한다."""
-    _send_embed(_build_check_embed(check, lottery_type, round_no))
+    embed, files = _build_check_message(check, lottery_type, round_no)
+    _send_embed(embed, files)
     logger.info("당첨 확인 알림 전송 완료 (type=%s, round=%s)", lottery_type, round_no)
