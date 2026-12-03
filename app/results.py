@@ -36,8 +36,15 @@ _LOTTO645_WINNING_HEADERS = {
     "Referer": "https://www.dhlottery.co.kr/lt645/result",
 }
 
+# 연금복권 720+ 회차별 당첨번호 조회 (공개 API, 로그인 불필요)
+_WIN720_WINNING_URL = "https://www.dhlottery.co.kr/pt720/selectPstPt720Info.do"
+_WIN720_WINNING_HEADERS = {**_LOTTO645_WINNING_HEADERS, "Referer": "https://www.dhlottery.co.kr/pt720/result"}
+
 # 구매내역의 번호 원문 한 줄: "[A] 자동: 8 22 32 33 35 36" (수동/반자동 포함)
 LOTTO_LINE_RE = re.compile(r"^\[(?P<slot>[A-E])\]\s*(?:자동|수동|반자동)\s*:\s*(?P<nums>.+)$")
+
+# 연금복권 구매내역의 번호 원문 한 줄: "2:633888" (조:6자리 번호)
+WIN720_LINE_RE = re.compile(r"^(?P<group>\d+):(?P<number>\d+)$")
 
 
 @dataclass
@@ -51,6 +58,17 @@ class WinningNumbers:
 
 
 @dataclass
+class Win720WinningNumbers:
+    """연금복권 720+ 특정 회차의 당첨번호."""
+
+    round: int
+    group: int  # 1등 조
+    number: str  # 1등 6자리 번호 (앞자리 0 유지)
+    bonus: str  # 보너스 6자리 번호 (조 무관)
+    draw_date: str  # "20261203"
+
+
+@dataclass
 class CheckResult:
     lottery_name: str
     round: str
@@ -59,6 +77,7 @@ class CheckResult:
     prize: str  # "1,000원" | "-"
     draw_date: str
     winning: WinningNumbers | None = None  # lotto645 전용: 당첨번호 조회 실패 시 None
+    winning720: Win720WinningNumbers | None = None  # win720 전용: 당첨번호 조회 실패 시 None
 
 
 class _BuyListCapturingEndpoint:
@@ -83,18 +102,42 @@ def _fetch_recent_purchases() -> list[dict]:
     return endpoint.rows
 
 
+def _parse_amount(text: str) -> int:
+    """"1,000원" -> 1000, "-" 같은 숫자 없는 값은 0."""
+    digits = re.sub(r"\D", "", text or "")
+    return int(digits) if digits else 0
+
+
 def _find_result(round_no: int, lottery_keyword: str) -> CheckResult | None:
-    for row in _fetch_recent_purchases():
-        if lottery_keyword in row.get("복권명", "") and row.get("회차", "").strip() == str(round_no):
-            return CheckResult(
-                lottery_name=row.get("복권명", ""),
-                round=row.get("회차", ""),
-                numbers=row.get("선택번호/복권번호", ""),
-                win_result=row.get("당첨결과", "정보없음"),
-                prize=row.get("당첨금", "-"),
-                draw_date=row.get("추첨일", ""),
-            )
-    return None
+    """구매내역에서 해당 회차의 모든 행(연금복권은 티켓 한 장이 한 행)을 모아 하나의 결과로 합친다."""
+    rows = [
+        row
+        for row in _fetch_recent_purchases()
+        if lottery_keyword in row.get("복권명", "") and row.get("회차", "").strip() == str(round_no)
+    ]
+    if not rows:
+        return None
+
+    first = rows[0]
+    results = [row.get("당첨결과", "정보없음") for row in rows]
+    if "당첨" in results:
+        win_result = "당첨"
+    elif "미추첨" in results:
+        win_result = "미추첨"
+    elif all(r == "낙첨" for r in results):
+        win_result = "낙첨"
+    else:
+        win_result = results[0]
+
+    total = sum(_parse_amount(row.get("당첨금", "")) for row in rows)
+    return CheckResult(
+        lottery_name=first.get("복권명", ""),
+        round=first.get("회차", ""),
+        numbers="\n".join(row.get("선택번호/복권번호", "") for row in rows),
+        win_result=win_result,
+        prize=f"{total:,}원" if total else "-",
+        draw_date=first.get("추첨일", ""),
+    )
 
 
 def fetch_lotto645_winning_numbers(round_no: int) -> WinningNumbers | None:
@@ -173,6 +216,108 @@ def lotto645_rank(game: list[int], winning: WinningNumbers) -> tuple[int | None,
     return rank, match_count, bonus_matched
 
 
+def fetch_win720_winning_numbers(round_no: int) -> Win720WinningNumbers | None:
+    """win720 특정 회차의 당첨번호를 공개 API에서 조회한다.
+
+    응답에는 여러 회차가 섞여 있으므로 해당 회차만 골라 쓴다. 조회에 실패하거나
+    값이 없으면 None을 반환하며, 어떤 예외도 밖으로 던지지 않는다.
+    """
+    try:
+        response = requests.get(
+            _WIN720_WINNING_URL,
+            params={"srchPsltEpsd": round_no},
+            headers=_WIN720_WINNING_HEADERS,
+            timeout=10,
+        )
+        response.raise_for_status()
+        items = (response.json().get("data") or {}).get("result") or []
+        rows = [i for i in items if int(i.get("psltEpsd") or 0) == round_no]
+
+        first = next((i for i in rows if int(i.get("wnSqNo") or 0) == 1), None)
+        bonus = next((i for i in rows if int(i.get("wnSqNo") or 0) == 21), None)
+        if first is None or bonus is None:
+            logger.warning("win720 %s회 당첨번호가 조회 목록에 없습니다.", round_no)
+            return None
+
+        raw_number = str(first.get("wnRnkVl") or "")
+        raw_bonus = str(bonus.get("wnRnkVl") or "")
+        number = raw_number.zfill(6)
+        bonus_number = raw_bonus.zfill(6)
+        group = int(first.get("wnBndNo") or 0)
+        if not group or not raw_number.isdigit() or not raw_bonus.isdigit():
+            logger.warning("win720 %s회 당첨번호가 아직 확정되지 않았습니다.", round_no)
+            return None
+
+        return Win720WinningNumbers(
+            round=round_no,
+            group=group,
+            number=number,
+            bonus=bonus_number,
+            draw_date=str(first.get("psltRflYmd") or ""),
+        )
+    except Exception:
+        logger.warning("win720 %s회 당첨번호 조회 실패", round_no, exc_info=True)
+        return None
+
+
+def parse_win720_tickets(numbers_text: str) -> list[tuple[int, str]]:
+    """구매내역 번호 원문("2:633888" 줄들)을 [(2, "633888"), ...] 로 파싱한다. 파싱 안 되는 줄은 건너뛴다."""
+    tickets: list[tuple[int, str]] = []
+    for raw_line in (numbers_text or "").split("\n"):
+        m = WIN720_LINE_RE.match(raw_line.strip())
+        if m:
+            tickets.append((int(m.group("group")), m.group("number")))
+    return tickets
+
+
+@dataclass
+class Win720Rank:
+    """연금복권 한 장의 판정 결과. label이 None이면 낙첨."""
+
+    label: str | None  # "1등" | "2등" | "보너스" | "3등" ~ "7등"
+    order: int | None  # 좋은 순서 (1등 < 2등 < 보너스 < 3등 < ... < 7등). 낙첨은 None
+    trailing: int  # 1등 번호와 끝에서부터 연속으로 일치하는 자리 수
+    bonus: bool  # 보너스 번호와 6자리가 모두 일치하는지
+
+
+# 끝에서 N자리 일치 -> 등수 (3등=5자리 ... 7등=1자리)
+_WIN720_TRAILING_RANK = {5: "3등", 4: "4등", 3: "5등", 2: "6등", 1: "7등"}
+_WIN720_ORDER = ["1등", "2등", "보너스", "3등", "4등", "5등", "6등", "7등"]
+
+
+def win720_rank_detail(rank: Win720Rank) -> str:
+    """판정 결과의 설명 문구 ("끝 3자리 일치" 등)."""
+    if rank.label is None:
+        return "일치 없음"
+    if rank.label == "1등":
+        return "조+6자리 일치"
+    if rank.label == "2등":
+        return "6자리 일치"
+    if rank.label == "보너스":
+        return "보너스 일치"
+    return f"끝 {rank.trailing}자리 일치"
+
+
+def win720_rank(group: int, number: str, winning: Win720WinningNumbers) -> Win720Rank:
+    """연금복권 한 장의 등수를 판정한다 (1등 -> 2등 -> 보너스 -> 3~7등 순서로 검사)."""
+    trailing = 0
+    for mine, win in zip(reversed(number), reversed(winning.number)):
+        if mine != win:
+            break
+        trailing += 1
+    bonus = number == winning.bonus
+
+    if trailing == 6 and len(number) == 6:
+        label = "1등" if group == winning.group else "2등"
+    elif bonus:
+        label = "보너스"
+    else:
+        label = _WIN720_TRAILING_RANK.get(trailing)
+
+    order = _WIN720_ORDER.index(label) + 1 if label else None
+    return Win720Rank(label=label, order=order, trailing=trailing, bonus=bonus)
+
+
 def check_lotto645_result(round_no: int) -> CheckResult | None:
     """lotto645 특정 회차의 결과를 구매내역에서 찾아 반환 (없으면 None)."""
     logger.info("lotto645 결과 확인 시작 (round=%s)", round_no)
@@ -191,4 +336,7 @@ def check_win720_result(round_no: int) -> CheckResult | None:
     result = _find_result(round_no, "연금복권")
     if result is None:
         logger.warning("win720 %s회 구매내역을 찾지 못했습니다.", round_no)
+        return None
+    # 티켓별 등수 표시용 당첨번호 (실패해도 None이라 알림에는 영향 없음)
+    result.winning720 = fetch_win720_winning_numbers(round_no)
     return result

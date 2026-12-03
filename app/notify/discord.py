@@ -21,10 +21,15 @@ from app.config import settings
 from app.purchase.types import PurchaseResult
 from app.results import (
     LOTTO_LINE_RE,
+    WIN720_LINE_RE,
     CheckResult,
     WinningNumbers,
+    Win720WinningNumbers,
     lotto645_rank,
     parse_lotto645_games,
+    parse_win720_tickets,
+    win720_rank,
+    win720_rank_detail,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,7 +59,7 @@ _FIELD_VALUE_MAX = 1024  # 디스코드 embed field value 최대 길이
 # lotto645: "[A] 자동: 8 22 32 33 35 36" -> "`A` 08 · 22 · 32 · 33 · 35 · 36"
 #           (파싱 정규식 LOTTO_LINE_RE는 app.results에 있다)
 # win720:   "2:023750"                  -> "`2조` 023750"
-_WIN720_LINE_RE = re.compile(r"^(?P<group>\d+):(?P<number>\d+)$")
+#           (파싱 정규식 WIN720_LINE_RE도 app.results에 있다)
 
 
 def _format_check_numbers(check: CheckResult, lottery_type: str) -> str:
@@ -71,7 +76,7 @@ def _format_check_numbers(check: CheckResult, lottery_type: str) -> str:
                 lines.append(f"`{m.group('slot')}` {nums}")
                 continue
         elif lottery_type == "win720":
-            m = _WIN720_LINE_RE.match(line)
+            m = WIN720_LINE_RE.match(line)
             if m:
                 lines.append(f"`{m.group('group')}조` {m.group('number')}")
                 continue
@@ -138,6 +143,42 @@ def _format_lotto645_check_numbers(check: CheckResult, winning: WinningNumbers) 
             best = rank
 
     return "\n".join(lines), best
+
+
+def _format_win720_ticket(group: int, number: str, winning: Win720WinningNumbers) -> tuple[str, int | None, str | None]:
+    """티켓 한 줄을 (표시 문자열, 등수 순서, 등수 라벨)로 만든다. 일치한 끝자리는 굵게(1등/2등/보너스는 전부)."""
+    rank = win720_rank(group, number, winning)
+    if rank.label is None:
+        return f"`{group}조` {number} → 낙첨", None, None
+
+    if rank.label in ("1등", "2등", "보너스"):
+        digits = f"**{number}**"
+    else:
+        digits = f"{number[:-rank.trailing]}**{number[-rank.trailing:]}**"
+    return f"`{group}조` {digits} → 🎉 **{rank.label}** ({win720_rank_detail(rank)})", rank.order, rank.label
+
+
+def _format_win720_check_numbers(check: CheckResult, winning: Win720WinningNumbers) -> tuple[str, str | None]:
+    """티켓별 등수 표시가 들어간 번호 필드와, 전체 티켓 중 최고 등수 라벨을 반환한다."""
+    lines = []
+    best_order: int | None = None
+    best_label: str | None = None
+    for raw_line in (check.numbers or "").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        tickets = parse_win720_tickets(line)
+        if not tickets:
+            lines.append(line)  # 파싱 안 되는 형식이면 원문 그대로 (방어적)
+            continue
+
+        text, order, label = _format_win720_ticket(*tickets[0], winning)
+        lines.append(text)
+        if order is not None and (best_order is None or order < best_order):
+            best_order, best_label = order, label
+
+    return "\n".join(lines), best_label
 
 
 def _send_embed(embed: dict, files: list[tuple[str, bytes, str]] | None = None) -> None:
@@ -272,6 +313,14 @@ def _build_check_embed(check: CheckResult | None, lottery_type: str, round_no: i
         if best is not None:
             title = f"{title} — 🎉 {best}등 당첨!"
             color = _COLOR_SUCCESS
+    elif lottery_type == "win720" and check.winning720 is not None:
+        winning = check.winning720
+        numbers_text, best_label = _format_win720_check_numbers(check, winning)
+        fields.append({"name": "당첨번호", "value": _field_value(f"`{winning.group}조` {winning.number} · 보너스 {winning.bonus}"), "inline": False})
+        fields.append({"name": "번호", "value": _field_value(numbers_text), "inline": False})
+        if best_label is not None:
+            title = f"{title} — 🎉 {best_label} 당첨!"
+            color = _COLOR_SUCCESS
     else:
         fields.append({"name": "번호", "value": _field_value(_format_check_numbers(check, lottery_type)), "inline": False})
 
@@ -283,27 +332,39 @@ def _build_check_message(
 ) -> tuple[dict, list[tuple[str, bytes, str]] | None]:
     """당첨 확인 (embed, 첨부파일 목록)을 만든다.
 
-    lotto645이고 당첨번호가 있으면 로또 공 이미지를 렌더링해 첨부한다. 이 경우 텍스트 필드인
-    "당첨번호"/"번호"는 이미지에 들어가므로 뺀다. 렌더링이 실패하면 기존 텍스트 embed로
-    폴백하며 첨부파일은 없다(None).
+    lotto645(당첨번호 있음) / win720(당첨번호 있음)이면 공 이미지를 렌더링해 첨부한다. 이 경우
+    텍스트 필드인 "당첨번호"/"번호"는 이미지에 들어가므로 뺀다. 렌더링이 실패하면 기존 텍스트
+    embed로 폴백하며 첨부파일은 없다(None).
     """
     embed = _build_check_embed(check, lottery_type, round_no)
-    if check is None or lottery_type != "lotto645" or check.winning is None:
+    if check is None:
+        return embed, None
+    if lottery_type == "lotto645" and check.winning is not None:
+        render_round = check.winning.round
+    elif lottery_type == "win720" and check.winning720 is not None:
+        render_round = check.winning720.round
+    else:
         return embed, None
 
     try:
         # Pillow가 없거나 깨져 있어도 알림 자체는 나가도록 import도 try 안에서 한다.
-        from app.notify.lotto_image import render_lotto645_check_image
+        from app.notify.lotto_image import render_lotto645_check_image, render_win720_check_image
 
-        games = [game for line in (check.numbers or "").split("\n") for game in parse_lotto645_games(line.strip())]
-        if not games:
-            raise ValueError("파싱된 게임이 없습니다.")
-        png = render_lotto645_check_image(games, check.winning)
+        if lottery_type == "lotto645":
+            games = [game for line in (check.numbers or "").split("\n") for game in parse_lotto645_games(line.strip())]
+            if not games:
+                raise ValueError("파싱된 게임이 없습니다.")
+            png = render_lotto645_check_image(games, check.winning)
+        else:
+            tickets = parse_win720_tickets(check.numbers)
+            if not tickets:
+                raise ValueError("파싱된 티켓이 없습니다.")
+            png = render_win720_check_image(tickets, check.winning720)
     except Exception:
         logger.warning("당첨 확인 이미지 생성에 실패해 텍스트 embed로 대체합니다.", exc_info=True)
         return embed, None
 
-    filename = f"lotto645_{check.winning.round}.png"
+    filename = f"{lottery_type}_{render_round}.png"
     embed["fields"] = [f for f in embed["fields"] if f["name"] not in ("당첨번호", "번호")]
     embed["image"] = {"url": f"attachment://{filename}"}
     return embed, [(filename, png, "image/png")]

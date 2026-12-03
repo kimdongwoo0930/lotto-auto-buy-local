@@ -18,7 +18,13 @@ import os
 
 from PIL import Image, ImageDraw, ImageFont
 
-from app.results import WinningNumbers, lotto645_rank
+from app.results import (
+    WinningNumbers,
+    Win720WinningNumbers,
+    lotto645_rank,
+    win720_rank,
+    win720_rank_detail,
+)
 
 # --- 렌더링 배율 -----------------------------------------------------------
 # 논리 좌표(logical px)로 레이아웃을 잡고, 3배 크게 그린 뒤 LANCZOS로 줄여서
@@ -161,19 +167,31 @@ def _draw_label(p: _Painter, x0: float, cy: float, text: str, width: float = _SL
     p.text(x0 + width / 2, cy - 0.5, text, 16, _TEXT)
 
 
-def _draw_result_badge(p: _Painter, cy: float, rank: int | None, match_count: int) -> None:
-    if rank is None:
-        p.text(_BADGE_CX, cy - 9, "낙첨", 17, _MUTED)
-        p.text(_BADGE_CX, cy + 12, f"{match_count}개 일치", 13, _MUTED)
+def _draw_badge(p: _Painter, cy: float, label: str | None, detail: str, cx: float = _BADGE_CX) -> None:
+    """오른쪽 결과 배지. label이 있으면 MATCH 색 알약 + 설명, 없으면 muted "낙첨" + 설명."""
+    if label is None:
+        p.text(cx, cy - 9, "낙첨", 17, _MUTED)
+        p.text(cx, cy + 12, detail, 13, _MUTED)
         return
 
-    pill_w, pill_h = 62, 28
-    x0 = _BADGE_CX - pill_w / 2
+    pill_w, pill_h = max(62, _text_width(p, label, 16) + 24), 28
+    x0 = cx - pill_w / 2
     y0 = cy - 9 - pill_h / 2
     p.rounded(x0, y0, x0 + pill_w, y0 + pill_h, pill_h / 2, MATCH_FILL)
-    p.text(_BADGE_CX, cy - 9, f"{rank}등", 16, MATCH_TEXT)
-    detail = "5개+보너스" if rank == 2 else f"{match_count}개 일치"
-    p.text(_BADGE_CX, cy + 18, detail, 13, _MUTED)
+    p.text(cx, cy - 9, label, 16, MATCH_TEXT)
+    p.text(cx, cy + 18, detail, 13, _MUTED)
+
+
+def _text_width(p: _Painter, text: str, size: float) -> float:
+    """논리 px 단위의 글자 폭."""
+    return p.font(size).getlength(text) / p.s
+
+
+def _draw_result_badge(p: _Painter, cy: float, rank: int | None, match_count: int) -> None:
+    if rank is None:
+        _draw_badge(p, cy, None, f"{match_count}개 일치")
+        return
+    _draw_badge(p, cy, f"{rank}등", "5개+보너스" if rank == 2 else f"{match_count}개 일치")
 
 
 def render_lotto645_check_image(games: list[tuple[str, list[int]]], winning: WinningNumbers) -> bytes:
@@ -219,6 +237,85 @@ def render_lotto645_check_image(games: list[tuple[str, list[int]]], winning: Win
             _draw_check_ball(p, ball_x0 + i * pitch, cy, n, lit=is_win or is_bonus_ring, ring=is_bonus_ring)
 
         _draw_result_badge(p, cy, rank, match_count)
+
+    return _finish(p)
+
+
+# 연금복권 당첨 확인 이미지: 라벨(당첨번호/보너스) | 조 | 공 6개 | 배지
+_W720_GROUP_W = 52  # 조 칸(알약/라벨) 폭
+_W720_WIDTH = 640
+_W720_BADGE_CX = _W720_WIDTH - _PAD_X - 58
+_W720_HEADER_PITCH = _ROW_H  # 당첨번호/보너스 두 행의 간격 (보너스 테두리가 닿지 않도록)
+_W720_BALL_X0 = _PAD_X + _LABEL_W + _W720_GROUP_W + 14 + _BALL_D / 2  # 첫 번째 공의 중심 x
+
+
+def _draw_pill(p: _Painter, x0: float, cy: float, text: str, width: float) -> None:
+    """MATCH 색 알약 (조 표시용)."""
+    h = _SLOT_SIZE
+    p.rounded(x0, cy - h / 2, x0 + width, cy + h / 2, h / 2, MATCH_FILL)
+    p.text(x0 + width / 2, cy - 0.5, text, 16, MATCH_TEXT)
+
+
+def render_win720_check_image(tickets: list[tuple[int, str]], winning: Win720WinningNumbers) -> bytes:
+    """연금복권 720+ 당첨번호와 티켓별 결과를 공 이미지로 그려 PNG 바이트로 반환한다. 문제가 생기면 예외를 던진다."""
+    if not tickets:
+        raise ValueError("그릴 티켓이 없습니다.")
+    for _, number in tickets:
+        if len(number) != 6 or not number.isdigit():
+            raise ValueError(f"연금복권 번호 형식 오류: {number!r}")
+
+    tickets = sorted(tickets, key=lambda t: t[0])
+    header_bottom = _PAD_TOP + _HEADER_H + _W720_HEADER_PITCH
+    height = header_bottom + _DIVIDER_GAP + len(tickets) * _ROW_H + _PAD_BOTTOM
+    p = _Painter(_W720_WIDTH, height)
+    p.rounded(0, 0, _W720_WIDTH, height, 14, _BG)
+
+    pitch = _BALL_D + _BALL_GAP
+    group_x0 = _PAD_X + _LABEL_W
+
+    # 상단 1행: 당첨번호 = 1등 조 + 6자리
+    cy = _PAD_TOP + _HEADER_H / 2
+    p.text(_PAD_X, cy, "당첨번호", 16, _MUTED, anchor="lm")
+    _draw_pill(p, group_x0, cy, f"{winning.group}조", _W720_GROUP_W)
+    for i, ch in enumerate(winning.number):
+        _draw_ball(p, _W720_BALL_X0 + i * pitch, cy, ch, MATCH_FILL, MATCH_TEXT)
+
+    # 상단 2행: 보너스 = 조 무관(각조) + 6자리 (흰색 테두리)
+    cy = _PAD_TOP + _HEADER_H / 2 + _W720_HEADER_PITCH
+    p.text(_PAD_X, cy, "보너스", 16, _MUTED, anchor="lm")
+    _draw_pill(p, group_x0, cy, "각조", _W720_GROUP_W)
+    for i, ch in enumerate(winning.bonus):
+        _draw_ball(p, _W720_BALL_X0 + i * pitch, cy, ch, MATCH_FILL, MATCH_TEXT, ring=True)
+
+    # 구분선
+    div_y = header_bottom + _DIVIDER_GAP / 2
+    p.line(_PAD_X, div_y, _W720_WIDTH - _PAD_X, div_y, _DIVIDER, width=1)
+
+    # 티켓별 행
+    row_top = header_bottom + _DIVIDER_GAP
+    for idx, (group, number) in enumerate(tickets):
+        cy = row_top + idx * _ROW_H + _ROW_H / 2
+        rank = win720_rank(group, number, winning)
+        if idx == 0:
+            p.text(_PAD_X, cy, "내 번호", 16, _MUTED, anchor="lm")
+
+        # 조는 1등일 때만 의미가 있으므로 그때만 MATCH 알약, 아니면 일반 라벨
+        if rank.label == "1등":
+            _draw_pill(p, group_x0, cy, f"{group}조", _W720_GROUP_W)
+        else:
+            _draw_label(p, group_x0, cy, f"{group}조", _W720_GROUP_W)
+
+        all_lit = rank.label in ("1등", "2등", "보너스")
+        for i, ch in enumerate(number):
+            x = _W720_BALL_X0 + i * pitch
+            if all_lit:
+                _draw_ball(p, x, cy, ch, MATCH_FILL, MATCH_TEXT, ring=rank.bonus and rank.label == "보너스")
+            elif i >= len(number) - rank.trailing:
+                _draw_ball(p, x, cy, ch, MATCH_FILL, MATCH_TEXT)
+            else:
+                _draw_ball(p, x, cy, ch, MISS_FILL, MISS_TEXT)
+
+        _draw_badge(p, cy, rank.label, win720_rank_detail(rank), _W720_BADGE_CX)
 
     return _finish(p)
 
